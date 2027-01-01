@@ -131,3 +131,120 @@ describe("PVF reader", () => {
 		expect(entry.absoluteOffset).toBe(PVF_HEADER_SIZE + header.dirTreeLength);
 	});
 });
+
+describe("PVF adaptive decryption key (60 / S2 direct crc32 key)", () => {
+	function rotateLeft4(x: number, y: number): number {
+		x = x >>> 0;
+		return ((x << y) | (x >>> (32 - y))) >>> 0;
+	}
+
+	function encryptPvfData(
+		data: Uint8Array,
+		crc32: number,
+		xorMask: number,
+	): Uint8Array {
+		const paddedLen = (data.length + 3) & 0xfffffffc;
+		const out = new Uint8Array(paddedLen);
+		out.set(data);
+		const view = new DataView(out.buffer);
+		const key = (xorMask ^ crc32) >>> 0;
+		for (let i = 0; i < paddedLen / 4; i++) {
+			const val = view.getUint32(i * 4, true);
+			const enc = (rotateLeft4(val, 6) ^ key) >>> 0;
+			view.setUint32(i * 4, enc, true);
+		}
+		return out;
+	}
+
+	function buildSyntheticPvf(fileVersion: number, xorMask: number): Buffer {
+		const path1 = "equipment/weapon.equ";
+		const content1 = Buffer.from("Hello 60/S2 PVF!", "utf-8");
+		const crc1 = 0x12345678;
+		const encContent1 = encryptPvfData(content1, crc1, xorMask);
+
+		const path2 = "character/fighter.chr";
+		const content2 = Buffer.from([0xb0, 0xd0, 0x01, 0x02, 0x03]);
+		const crc2 = 0x87654321;
+		const encContent2 = encryptPvfData(content2, crc2, xorMask);
+
+		const makeEntry = (
+			fileNumber: number,
+			filePath: string,
+			fileLength: number,
+			fileCrc32: number,
+			relativeOffset: number,
+		) => {
+			const pathBuf = Buffer.from(filePath, "ascii");
+			const buf = Buffer.alloc(4 + 4 + pathBuf.length + 4 + 4 + 4);
+			let off = 0;
+			buf.writeUInt32LE(fileNumber, off);
+			off += 4;
+			buf.writeInt32LE(pathBuf.length, off);
+			off += 4;
+			pathBuf.copy(buf, off);
+			off += pathBuf.length;
+			buf.writeInt32LE(fileLength, off);
+			off += 4;
+			buf.writeUInt32LE(fileCrc32, off);
+			off += 4;
+			buf.writeInt32LE(relativeOffset, off);
+			return buf;
+		};
+
+		const rawTree = Buffer.concat([
+			makeEntry(0, path1, content1.length, crc1, 0),
+			makeEntry(1, path2, content2.length, crc2, encContent1.length),
+		]);
+		const dirTreeChecksum = 0xdeadbeef;
+		const encTree = encryptPvfData(rawTree, dirTreeChecksum, xorMask);
+
+		const header = Buffer.alloc(PVF_HEADER_SIZE);
+		header.writeInt32LE(0x24, 0);
+		header.writeInt32LE(fileVersion, 40);
+		header.writeInt32LE(encTree.length, 44);
+		header.writeUInt32LE(dirTreeChecksum, 48);
+		header.writeInt32LE(2, 52);
+
+		return Buffer.concat([
+			header,
+			Buffer.from(encTree),
+			Buffer.from(encContent1),
+			Buffer.from(encContent2),
+		]);
+	}
+
+	test("should read and decrypt 60/S2 PVF using direct crc32 key (no XOR constant)", async () => {
+		const tmpPath = `${import.meta.dir}/../../.tmp-test-pvf-v60.pvf`;
+		await Bun.write(tmpPath, buildSyntheticPvf(68733, 0));
+		try {
+			const { header, entries, getFileData } = await readPvf(tmpPath);
+			expect(header.fileVersion).toBe(68733);
+			expect(entries.length).toBe(2);
+			expect(entries[0]!.filePath).toBe("equipment/weapon.equ");
+			expect(entries[1]!.filePath).toBe("character/fighter.chr");
+
+			const data0 = await getFileData(entries[0]!);
+			expect(data0.toString("utf-8")).toBe("Hello 60/S2 PVF!");
+
+			const data1 = await getFileData(entries[1]!);
+			expect([...data1]).toEqual([0xb0, 0xd0, 0x01, 0x02, 0x03]);
+		} finally {
+			await Bun.file(tmpPath).delete();
+		}
+	});
+
+	test("should still read and decrypt 70-style PVF using PASSWORD_PVF XOR mask", async () => {
+		const tmpPath = `${import.meta.dir}/../../.tmp-test-pvf-v70.pvf`;
+		await Bun.write(tmpPath, buildSyntheticPvf(48984, 0x81a79011));
+		try {
+			const { header, entries, getFileData } = await readPvf(tmpPath);
+			expect(header.fileVersion).toBe(48984);
+			expect(entries.length).toBe(2);
+			expect(entries[0]!.filePath).toBe("equipment/weapon.equ");
+			const data0 = await getFileData(entries[0]!);
+			expect(data0.toString("utf-8")).toBe("Hello 60/S2 PVF!");
+		} finally {
+			await Bun.file(tmpPath).delete();
+		}
+	});
+});
