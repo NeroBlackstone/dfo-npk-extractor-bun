@@ -4,6 +4,9 @@ import type { PvfFileEntry, PvfHeader } from "./types";
 /** PVF 固定解密密钥 */
 const PASSWORD_PVF = 0x81a79011;
 
+/** 目录树密钥自适应候选掩码：先尝试直接用 crc32（60版/S2版），再尝试 crc32 ^ PASSWORD_PVF（70版等） */
+const PVF_XOR_MASK_CANDIDATES = [0, PASSWORD_PVF] as const;
+
 /** PVF 文件头大小 (4 + 36 + 4 + 4 + 4 + 4 = 56) */
 export const PVF_HEADER_SIZE = 56;
 
@@ -24,11 +27,12 @@ export function decryptPvfData(
 	data: Uint8Array,
 	len: number,
 	crc32: number,
+	xorMask: number = PASSWORD_PVF,
 ): Uint8Array {
 	const out = new Uint8Array(data);
 	const view = new DataView(out.buffer, out.byteOffset, out.byteLength);
 	const wordCount = Math.floor(len / 4);
-	const key = (PASSWORD_PVF ^ crc32) >>> 0;
+	const key = (xorMask ^ crc32) >>> 0;
 
 	for (let i = 0; i < wordCount; i++) {
 		const offset = i * 4;
@@ -38,6 +42,30 @@ export function decryptPvfData(
 	}
 
 	return out;
+}
+
+/**
+ * 校验目录树解析结果是否符合正常 PVF 条目特征（检查前 200 条）
+ */
+function isValidPvfDirectory(entries: PvfFileEntry[]): boolean {
+	const sampleCount = Math.min(entries.length, 200);
+	for (let i = 0; i < sampleCount; i++) {
+		const entry = entries[i]!;
+		const { filePath, fileLength, relativeOffset } = entry;
+		if (filePath.length === 0 || fileLength < 0 || relativeOffset < 0) {
+			return false;
+		}
+		if (!filePath.includes("/") && !filePath.includes(".")) {
+			return false;
+		}
+		for (let j = 0; j < filePath.length; j++) {
+			const code = filePath.charCodeAt(j);
+			if (code < 0x20 || code > 0x7e) {
+				return false;
+			}
+		}
+	}
+	return true;
 }
 
 /**
@@ -129,19 +157,42 @@ export async function readPvf(pvfPath: string): Promise<{
 			.slice(dirTreeOffset, dirTreeOffset + header.dirTreeLength)
 			.arrayBuffer(),
 	);
-	const dirTreeData = decryptPvfData(
-		dirTreeRaw,
-		header.dirTreeLength,
-		header.dirTreeChecksum,
-	);
 
-	// 解析目录树
+	// 自适应检测目录树解密密钥并解析目录树
 	const dataBaseOffset = PVF_HEADER_SIZE + header.dirTreeLength;
-	const entries = readPvfDirectory(
-		dirTreeData,
-		header.numFilesInDirTree,
-		dataBaseOffset,
-	);
+	let detectedXorMask: number = PASSWORD_PVF;
+	let entries: PvfFileEntry[] | null = null;
+	let lastError: unknown = null;
+
+	for (const xorMask of PVF_XOR_MASK_CANDIDATES) {
+		try {
+			const dirTreeData = decryptPvfData(
+				dirTreeRaw,
+				header.dirTreeLength,
+				header.dirTreeChecksum,
+				xorMask,
+			);
+			const parsed = readPvfDirectory(
+				dirTreeData,
+				header.numFilesInDirTree,
+				dataBaseOffset,
+			);
+			if (isValidPvfDirectory(parsed)) {
+				detectedXorMask = xorMask;
+				entries = parsed;
+				break;
+			}
+		} catch (err) {
+			lastError = err;
+		}
+	}
+
+	if (!entries) {
+		if (lastError instanceof Error) {
+			throw lastError;
+		}
+		throw new Error("Failed to decrypt PVF directory tree with known key rules");
+	}
 
 	/**
 	 * 按需从磁盘读取并解密指定条目的文件数据
@@ -162,7 +213,12 @@ export async function readPvf(pvfPath: string): Promise<{
 		);
 
 		// 解密文件内容（返回新 buffer，不修改原数据）
-		const decrypted = decryptPvfData(rawData, computedLength, entry.fileCrc32);
+		const decrypted = decryptPvfData(
+			rawData,
+			computedLength,
+			entry.fileCrc32,
+			detectedXorMask,
+		);
 
 		// 只返回实际长度（去掉末尾补零）
 		return Buffer.from(decrypted.subarray(0, entry.fileLength));
